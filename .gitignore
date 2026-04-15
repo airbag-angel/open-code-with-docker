@@ -1,0 +1,17 @@
+# Credenciales - NUNCA versionar
+.env
+.env.*.local
+*.key
+*.pem
+*.p12
+*.pfx
+secrets.*
+credentials.*
+
+# Archivos sensibles que pudieran aparecer en workspace
+workspace/.env
+workspace/.env.*
+workspace/*.key
+workspace/*.pem
+workspace/secrets.*
+workspace/credentials.*

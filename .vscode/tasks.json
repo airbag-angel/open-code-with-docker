@@ -1,0 +1,30 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "OpenCode: Lanzar agente",
+      "type": "shell",
+      "command": "docker compose run --rm opencode",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "focus": true, "panel": "new" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "OpenCode: Shell del contenedor",
+      "type": "shell",
+      "command": "docker compose run --rm opencode bash",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "focus": true, "panel": "new" },
+      "problemMatcher": []
+    },
+    {
+      "label": "OpenCode: Reconstruir imagen",
+      "type": "shell",
+      "command": "docker compose build --no-cache",
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": []
+    }
+  ]
+}

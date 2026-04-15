@@ -1,0 +1,11 @@
+{
+  "provider": {
+    "amazon-bedrock": {
+      "options": {
+        "region": "us-east-1"
+      }
+    }
+  },
+  "model": "amazon-bedrock/zai.glm-5",
+  "instructions": ["./instructions.md"]
+}

@@ -1,0 +1,31 @@
+{
+    "json.schemas": [
+        {
+            "fileMatch": [
+                "**/opencode.json"
+            ],
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "model": {
+                        "type": "string"
+                    },
+                    "provider": {
+                        "type": "object"
+                    },
+                }
+            }
+        }
+    ],
+    "terminal.integrated.defaultProfile.linux": "OpenCode Docker",
+    "terminal.integrated.profiles.linux": {
+        "OpenCode Docker": {
+            "path": "bash",
+            "args": [
+                "-c",
+                "docker compose run --rm opencode"
+            ],
+            "overrideName": true
+        }
+    }
+}
