@@ -6,90 +6,104 @@ Agente de IA en terminal basado en [OpenCode](https://opencode.ai) corriendo sob
 
 ## Requisitos previos
 
-| Herramienta              | Versión mínima      |
+| Herramienta              | Version minima      |
 | ------------------------ | ------------------- |
 | Docker                   | 24+                 |
 | Docker Compose           | v2 (plugin)         |
+| make                     | cualquiera          |
 | Credenciales AWS Bedrock | Bearer token activo |
 
-> **AWS Bedrock:** necesitas acceso habilitado al modelo `amazon-bedrock/zai.glm-5` en la región configurada (`us-east-1` por defecto). El acceso se gestiona desde la consola de AWS → Bedrock → Model Access.
+> **AWS Bedrock:** necesitas acceso habilitado al modelo `amazon-bedrock/zai.glm-5` en la region configurada (`us-east-1` por defecto). El acceso se gestiona desde la consola de AWS -> Bedrock -> Model Access.
 
 ---
 
 ## Modelo de seguridad
 
-El agente tiene acceso de lectura/escritura al directorio que se monta en `/workspace` dentro del contenedor. Para evitar que el agente pueda acceder al token de AWS Bedrock y otros archivos de configuración sensibles, **solo se monta el subdirectorio `workspace/`** — nunca la raíz del proyecto.
+El agente tiene acceso de lectura/escritura al directorio que se monta en `/workspace` dentro del contenedor. Para evitar que el agente pueda acceder al token de AWS Bedrock y otros archivos de configuracion sensibles, **solo se monta el subdirectorio `workspace/`** — nunca la raiz del proyecto.
 
 ```text
 open-code/          <- raiz del proyecto (el agente NO tiene acceso)
-├── .env            ← credenciales AWS, NUNCA entra al contenedor
-├── docker-compose.yml
-├── dockerfile
-└── workspace/      ← lo único que se monta en /workspace
-    ├── opencode.json
-    ├── instructions.md
-    └── <tus proyectos aquí>
+|-- .env            <- credenciales AWS, NUNCA entra al contenedor
+|-- Dockerfile
+|-- docker-compose.yml
+`-- workspace/      <- lo unico que se monta en /workspace
+    |-- opencode.json
+    |-- instructions.md
+    `-- <tus proyectos aqui>
 ```
 
-El token `AWS_BEARER_TOKEN_BEDROCK` se inyecta como variable de entorno del proceso vía `env_file`, pero el **archivo** `.env` nunca es accesible desde dentro del contenedor.
+El token `AWS_BEARER_TOKEN_BEDROCK` se inyecta como variable de entorno del proceso via `env_file`, pero el **archivo** `.env` nunca es accesible desde dentro del contenedor.
+
+El filesystem del contenedor es **read-only** por defecto. El agente solo puede escribir en `/workspace` (volumen montado) y en directorios temporales definidos con `tmpfs`.
 
 ---
 
-## Configuración inicial
+## Configuracion inicial
 
-### 1. Copiar variables de entorno
+### Paso 1 — Ejecutar setup
 
 ```bash
-cp .env.example .env
+bash setup.sh
 ```
 
-Edita `.env` con tus valores reales:
+El script detecta automaticamente tu usuario, UID y GID del host, y los escribe en `.env`. Esto garantiza que los archivos que el agente cree en `workspace/` tengan el mismo propietario que tu usuario en el host.
+
+### Paso 2 — Completar credenciales AWS
+
+Edita `.env` y agrega tu token de Bedrock:
 
 ```ini
-# Versión de Node (build-time)
-NODE_ALIAS=lts/iron        # lts/iron = Node 20 | lts/jod = Node 22
-NVM_VERSION=0.40.2
-
-# Recursos del contenedor
-CONTAINER_MEMORY=8G        # Ajusta según RAM disponible
-CONTAINER_CPUS=6.0         # Ajusta según núcleos disponibles
-
-# Credenciales AWS Bedrock
 AWS_BEARER_TOKEN_BEDROCK=<tu-bearer-token>
-AWS_REGION=us-east-1       # GLM-5 disponible en: us-east-1 | us-west-2 | eu-west-1
 ```
 
-> `.env` está en `.gitignore`. Nunca lo versiones ni lo copies dentro de `workspace/`.
+El resto de variables ya fue configurado por `setup.sh`. Revisa y ajusta los recursos si lo necesitas:
 
-### 2. Construir la imagen
+```ini
+CONTAINER_MEMORY=8G    # Ajusta segun RAM disponible
+CONTAINER_CPUS=6.0     # Ajusta segun nucleos disponibles
+```
+
+### Paso 3 — Construir la imagen
 
 ```bash
-docker compose build
+make build
+# equivalente: docker compose build
 ```
 
-La imagen instala Ubuntu 24.04 + NVM + Node.js + `opencode-ai` globalmente. El build solo se necesita la primera vez o al cambiar `NODE_ALIAS`/`NVM_VERSION`.
+La imagen usa un build multi-stage: el stage builder instala NVM + Node + opencode-ai; el stage runtime solo copia el resultado. `curl` no llega a la imagen final.
 
 ---
 
 ## Levantar el agente
 
-### Opción A — Terminal directo
+### Opcion A — Terminal directo
 
 ```bash
 # Lanzar agente OpenCode interactivo
 docker compose run --rm opencode
 
-# Entrar al shell del contenedor (debug / exploración)
+# Entrar al shell del contenedor (debug)
+# Nota: filesystem read-only — solo /workspace y /tmp son escribibles
 docker compose run --rm opencode bash
 ```
 
-### Opción B — VS Code Tasks
+### Opcion B — make
+
+```bash
+make run      # Agente interactivo
+make shell    # Shell bash para debug
+make rebuild  # Rebuild sin cache
+make clean    # Eliminar imagen y contenedores
+make logs     # Ver logs del ultimo contenedor
+```
+
+### Opcion C — VS Code Tasks
 
 Tres formas de ejecutar una tarea desde VS Code:
 
 #### 1. Paleta de comandos
 
-`Ctrl+Shift+P` → escribe `Tasks: Run Task` → selecciona la tarea del menú.
+`Ctrl+Shift+P` -> escribe `Tasks: Run Task` -> selecciona la tarea del menu.
 
 #### 2. Atajo directo (default build task)
 
@@ -97,41 +111,42 @@ Tres formas de ejecutar una tarea desde VS Code:
 Ctrl+Shift+B
 ```
 
-Ejecuta `OpenCode: Lanzar agente` directamente, sin menú. Es la tarea marcada como `isDefault` en `.vscode/tasks.json`.
+Ejecuta `OpenCode: Lanzar agente` directamente, sin menu. Es la tarea marcada como `isDefault` en `.vscode/tasks.json`.
 
-#### 3. Menú Terminal
+#### 3. Menu Terminal
 
-`Terminal` → `Run Task...` → selecciona la tarea.
+`Terminal` -> `Run Task...` -> selecciona la tarea.
 
 ---
 
 Tareas disponibles (`.vscode/tasks.json`):
 
-| Tarea                            | Descripción                                          |
+| Tarea                            | Descripcion                                          |
 | -------------------------------- | ---------------------------------------------------- |
-| `OpenCode: Lanzar agente`        | Agente interactivo (default: `Ctrl+Shift+B`)            |
-| `OpenCode: Shell del contenedor` | Abre bash dentro del contenedor                      |
+| `OpenCode: Lanzar agente`        | Agente interactivo (default: `Ctrl+Shift+B`)         |
+| `OpenCode: Shell del contenedor` | Shell bash dentro del contenedor                     |
 | `OpenCode: Reconstruir imagen`   | Rebuild sin cache                                    |
 
-> Todas las tareas abren un panel de terminal nuevo con foco automático, el agente queda interactivo de inmediato.
+> Todas las tareas abren un panel de terminal nuevo con foco automatico.
 
-### Opción C — Terminal integrado de VS Code
+### Opcion D — Terminal integrado de VS Code
 
-El perfil `OpenCode Docker` está preconfigurado. Al abrir una terminal nueva en VS Code, selecciona ese perfil y lanza el agente directamente.
+El perfil `OpenCode Docker` esta preconfigurado. Al abrir una terminal nueva en VS Code, selecciona ese perfil y lanza el agente directamente.
 
 ---
 
 ## Reconstruir la imagen
 
-Necesario al cambiar `Dockerfile`, `NODE_ALIAS` o `NVM_VERSION`:
+Necesario al cambiar `Dockerfile`, `NODE_ALIAS`, `NVM_VERSION` u `OPENCODE_VERSION`:
 
 ```bash
-docker compose build --no-cache
+make rebuild
+# equivalente: docker compose build --no-cache
 ```
 
 ---
 
-## Configuración del agente (`workspace/opencode.json`)
+## Configuracion del agente (`workspace/opencode.json`)
 
 ```json
 {
@@ -147,7 +162,7 @@ docker compose build --no-cache
 }
 ```
 
-- **`model`** — cambia aquí para usar otro modelo Bedrock disponible.
+- **`model`** — cambia aqui para usar otro modelo Bedrock disponible.
 - **`instructions`** — apunta a `workspace/instructions.md`, el system prompt del agente.
 - **`region`** — debe coincidir con `AWS_REGION` en `.env`.
 
@@ -157,22 +172,25 @@ docker compose build --no-cache
 
 ```text
 open-code/
-├── dockerfile           # Imagen Ubuntu + NVM + opencode-ai
-├── docker-compose.yml   # Monta solo workspace/, no la raíz
-├── .env.example         # Plantilla de variables (sin valores reales)
-├── .env                 # Credenciales reales — NUNCA versionar
-├── .gitignore
-├── .vscode/
-│   ├── tasks.json       # Tasks preconfiguradas
-│   ├── settings.json    # Terminal profile + schema JSON
-│   └── extensions.json  # Extensión recomendada: sst-dev.opencode
-└── workspace/           # ← ÚNICO directorio montado en /workspace
-    ├── opencode.json    # Config del agente (modelo, provider, instrucciones)
-    ├── instructions.md  # System prompt del agente (rol, protocolo, seguridad)
-    └── <proyectos/>     # Aquí van los proyectos en los que trabaja el agente
+|-- Dockerfile           # Build multi-stage: builder + runtime
+|-- docker-compose.yml   # Monta solo workspace/, read-only filesystem
+|-- Makefile             # Comandos comunes (make run, make build, etc.)
+|-- setup.sh             # Configura .env con identidad del usuario host
+|-- .dockerignore        # Excluye archivos innecesarios del build context
+|-- .env.example         # Plantilla de variables (sin valores reales)
+|-- .env                 # Credenciales reales — NUNCA versionar
+|-- .gitignore
+|-- .vscode/
+|   |-- tasks.json       # Tasks preconfiguradas
+|   |-- settings.json    # Terminal profile + schema JSON
+|   `-- extensions.json  # Extension recomendada: sst-dev.opencode
+`-- workspace/           # <- UNICO directorio montado en /workspace
+    |-- opencode.json    # Config del agente (modelo, provider, instrucciones)
+    |-- instructions.md  # System prompt del agente (rol, protocolo, seguridad)
+    `-- <proyectos/>     # Aqui van los proyectos en los que trabaja el agente
 ```
 
-> El agente tiene acceso completo a `workspace/`. Todo lo que esté fuera de ese directorio es invisible para él.
+> El agente tiene acceso completo a `workspace/`. Todo lo que este fuera de ese directorio es invisible para el.
 
 ---
 
@@ -184,51 +202,60 @@ Los proyectos sobre los que quieres que trabaje el agente deben estar dentro de 
 # Clonar un proyecto en el workspace
 git clone <repo> workspace/mi-proyecto
 
-# El agente lo verá en /workspace/mi-proyecto al iniciar
-docker compose run --rm opencode
+# El agente lo vera en /workspace/mi-proyecto al iniciar
+make run
 ```
 
 ---
 
-## Comandos de referencia rápida
+## Comandos de referencia rapida
 
 ```bash
-# Primera vez
-cp .env.example .env && docker compose build
+# Primera vez (obligatorio)
+bash setup.sh
+
+# Editar credenciales y luego construir
+# (editar .env manualmente con AWS_BEARER_TOKEN_BEDROCK)
+make build
 
 # Uso diario
-docker compose run --rm opencode
+make run
 
 # Debug / explorar contenedor
-docker compose run --rm opencode bash
+make shell
 
-# Reconstruir tras cambios en Dockerfile o .env de build
-docker compose build --no-cache
+# Reconstruir tras cambios en Dockerfile o variables de build
+make rebuild
 
-# Ver logs del último contenedor
-docker compose logs
+# Limpiar
+make clean
 
-# Limpiar contenedores detenidos
-docker compose down --remove-orphans
+# Ver logs
+make logs
 ```
 
 ---
 
 ## Seguridad
 
-| Capa | Mecanismo | Qué protege |
+| Capa | Mecanismo | Que protege |
 | ---- | --------- | ----------- |
-| Filesystem | Solo `workspace/` montado en el contenedor | `.env`, `dockerfile`, `docker-compose.yml` inaccesibles para el agente |
-| Proceso | `env_file` inyecta vars sin exponer el archivo | El token existe en el proceso, no como archivo legible |
+| Filesystem | Solo `workspace/` montado | `.env`, `Dockerfile`, `docker-compose.yml` inaccesibles para el agente |
+| Read-only | `read_only: true` + tmpfs selectivo | El agente no puede modificar la imagen ni instalar software |
+| Proceso | `env_file` inyecta vars sin exponer el archivo | Token existe en el proceso, no como archivo legible |
+| UID/GID | `HOST_UID/GID` iguales al host | Archivos en workspace tienen propietario correcto — sin conflictos de permisos |
 | Capabilities | Solo `CHOWN`, `SETUID`, `SETGID` | Superficie de escalada de privilegios reducida |
-| Privileges | `no-new-privileges: true` | El proceso no puede adquirir más privilegios en runtime |
-| Usuario | Corre como `devuser` (no root) | Daño contenido si hay escape de sandbox |
+| Privileges | `no-new-privileges: true` | El proceso no puede adquirir mas privilegios en runtime |
+| Usuario | Corre como `HOST_USERNAME` (no root) | Dano contenido si hay escape de sandbox |
 | Git | `.env` y variantes en `.gitignore` | Credenciales nunca llegan al repositorio |
-| System prompt | `instructions.md` prohíbe leer env vars y archivos fuera de `/workspace` | Control de comportamiento del agente ante solicitudes maliciosas |
+| System prompt | `instructions.md` prohibe leer env vars | Control de comportamiento del agente |
+
+> Si opencode falla con error `read-only file system`, identifica el path en el log y agrega
+> una entrada en la seccion `tmpfs:` de `docker-compose.yml`. Ver `DOCKER.md` para detalles.
 
 ---
 
-## Documentación oficial
+## Documentacion oficial
 
 | Recurso                           | URL                                                                                    |
 | --------------------------------- | -------------------------------------------------------------------------------------- |

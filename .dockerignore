@@ -1,0 +1,27 @@
+# .dockerignore — excluye archivos innecesarios del build context.
+# Nada del host se copia al imagen (todo el contenido viene del builder stage),
+# así que el contexto solo necesita el Dockerfile. El resto es overhead puro.
+
+# Control de versiones
+.git/
+.gitignore
+
+# Documentación
+*.md
+
+# Editor y configuración de IDE
+.vscode/
+.editorconfig
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Directorios de runtime (no van en la imagen)
+workspace/
+.pnotes/
+
+# Herramientas del proyecto (no necesarias en imagen)
+Makefile
+setup.sh

@@ -4,16 +4,41 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
+        # Identidad del usuario host — deben coincidir con los del host para
+        # que los archivos creados en /workspace tengan el ownership correcto.
+        # Ejecuta ./setup.sh para auto-completar estos valores.
+        HOST_USERNAME: ${HOST_USERNAME:-devuser}
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+        # Versiones de build
         NVM_VERSION: ${NVM_VERSION:-0.40.2}
         NODE_ALIAS: ${NODE_ALIAS:-lts/iron}
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-latest}
     image: opencode-bedrock:latest
     container_name: opencode_bedrock
     volumes:
+      # Solo workspace/ se monta — .env, Dockerfile y docker-compose.yml
+      # quedan fuera del alcance del agente (modelo de seguridad del filesystem).
       - ${PWD}/workspace:/workspace
     env_file:
       - .env
     stdin_open: true
     tty: true
+    # Filesystem de solo lectura: el agente solo puede escribir en /workspace (volumen)
+    # y en los tmpfs declarados abajo. Toda otra ruta del contenedor es inmutable.
+    read_only: true
+    tmpfs:
+      # Directorio temporal del sistema.
+      # exec requerido: Node.js extrae addons nativos (.node) a /tmp y los carga
+      # via dlopen(). Sin exec el kernel bloquea el mmap y opencode cuelga.
+      - /tmp:mode=1777,exec
+      # Directorios de escritura del usuario en runtime (opencode-ai, Node.js, npm).
+      # uid/gid garantizan que el tmpfs sea owned por el usuario del contenedor,
+      # no por root — sin esto mkdir falla con EACCES dentro del tmpfs.
+      - /home/${HOST_USERNAME:-devuser}/.cache:mode=0755,uid=${HOST_UID:-1000},gid=${HOST_GID:-1000}
+      - /home/${HOST_USERNAME:-devuser}/.local:mode=0755,uid=${HOST_UID:-1000},gid=${HOST_GID:-1000}
+      - /home/${HOST_USERNAME:-devuser}/.npm:mode=0755,uid=${HOST_UID:-1000},gid=${HOST_GID:-1000}
+      - /home/${HOST_USERNAME:-devuser}/.config:mode=0755,uid=${HOST_UID:-1000},gid=${HOST_GID:-1000}
     cap_drop:
       - ALL
     cap_add:

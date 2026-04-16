@@ -1,293 +1,311 @@
 # Ecosistema Docker — Arquitectura y funcionamiento
 
-Este documento explica en profundidad cómo funcionan el `dockerfile`, `docker-compose.yml` y `.env` de este proyecto, cómo interactúan entre sí, las decisiones de diseño detrás de cada configuración, y los puntos de mejora identificados para futuras contribuciones.
+Este documento explica en profundidad como funcionan el `Dockerfile`, `docker-compose.yml` y `.env`
+de este proyecto, como interactuan entre si, las decisiones de diseno detras de cada configuracion,
+y el estado de las mejoras implementadas y las deudas tecnicas pendientes.
 
 ---
 
-## Índice
+## Indice
 
-1. [Visión general del ecosistema](#1-visión-general-del-ecosistema)
-2. [Flujo de construcción y ejecución](#2-flujo-de-construcción-y-ejecución)
-3. [dockerfile — análisis línea a línea](#3-dockerfile--análisis-línea-a-línea)
-4. [docker-compose.yml — análisis sección a sección](#4-docker-composeyml--análisis-sección-a-sección)
+1. [Vision general del ecosistema](#1-vision-general-del-ecosistema)
+2. [Flujo de construccion y ejecucion](#2-flujo-de-construccion-y-ejecucion)
+3. [Dockerfile — analisis por stage](#3-dockerfile--analisis-por-stage)
+4. [docker-compose.yml — analisis seccion a seccion](#4-docker-composeyml--analisis-seccion-a-seccion)
 5. [.env — variables y su ciclo de vida](#5-env--variables-y-su-ciclo-de-vida)
 6. [Modelo de seguridad](#6-modelo-de-seguridad)
-7. [Ventajas del diseño actual](#7-ventajas-del-diseño-actual)
-8. [Puntos de mejora para contribuciones](#8-puntos-de-mejora-para-contribuciones)
+7. [Ventajas del diseno actual](#7-ventajas-del-diseno-actual)
+8. [Mejoras implementadas y deudas tecnicas](#8-mejoras-implementadas-y-deudas-tecnicas)
 
 ---
 
-## 1. Visión general del ecosistema
+## 1. Vision general del ecosistema
 
-El proyecto usa tres archivos que cumplen roles distintos y complementarios:
+El proyecto usa cinco archivos que cumplen roles distintos y complementarios:
 
 ```text
-.env                  → Define variables para build-time y runtime
+setup.sh              -> Detecta usuario host y escribe HOST_USERNAME/UID/GID en .env
     |
     v
-dockerfile            → Construye la imagen con Node.js + opencode-ai
+.env                  -> Define variables para build-time y runtime
     |
     v
-docker-compose.yml    → Orquesta la ejecución: mounts, env, recursos, seguridad
+Dockerfile            -> Build multi-stage: builder (NVM+Node) + runtime (imagen limpia)
     |
     v
-workspace/            → Único directorio visible para el agente en /workspace
+docker-compose.yml    -> Orquesta la ejecucion: mounts, env, recursos, seguridad
+    |
+    v
+workspace/            -> Unico directorio visible para el agente en /workspace
 ```
 
-La separación de responsabilidades es intencional:
+La separacion de responsabilidades es intencional:
 
-| Archivo             | Responsabilidad                                      |
-| ------------------- | ---------------------------------------------------- |
-| `.env`              | Valores de configuración (build-time y runtime)      |
-| `dockerfile`        | Imagen reproducible e inmutable                      |
-| `docker-compose.yml`| Configuración de ejecución: volúmenes, red, recursos |
-
-Esta separación permite cambiar la configuración de ejecución (`.env`, `docker-compose.yml`) sin reconstruir la imagen, y cambiar la imagen (`dockerfile`) sin tocar la orquestación.
+| Archivo             | Responsabilidad                                          |
+| ------------------- | -------------------------------------------------------- |
+| `setup.sh`          | Configuracion inicial de identidad del usuario host      |
+| `.env`              | Valores de configuracion (build-time y runtime)          |
+| `Dockerfile`        | Imagen reproducible e inmutable (multi-stage)            |
+| `docker-compose.yml`| Configuracion de ejecucion: volumenes, red, recursos     |
+| `Makefile`          | Comandos comunes abreviados (make run, make build, etc.) |
 
 ---
 
-## 2. Flujo de construcción y ejecución
+## 2. Flujo de construccion y ejecucion
 
-### Fase 1 — Build (`docker compose build`)
+### Paso 0 — Setup inicial (`bash setup.sh`)
+
+Obligatorio la primera vez. El script detecta la identidad del usuario en el host y la escribe en `.env`:
+
+```text
+Sistema operativo host
+ |- $(id -un)  -> HOST_USERNAME=Mateo
+ |- $(id -u)   -> HOST_UID=1001
+ `- $(id -g)   -> HOST_GID=1001
+                    |
+                    v
+               .env (upsert)
+```
+
+Esto garantiza que el usuario creado dentro del contenedor tenga el mismo UID/GID
+que el usuario del host. Sin este paso, los archivos creados por el agente en
+`workspace/` tendrian un propietario diferente al del host, causando conflictos
+de permisos en git y editores.
+
+### Fase 1 — Build (`docker compose build` o `make build`)
 
 ```text
 .env
- ├─ NVM_VERSION=0.40.2   ──┐
- └─ NODE_ALIAS=lts/iron  ──┤
-                           ▼
+ |- HOST_USERNAME, HOST_UID, HOST_GID  --+
+ |- NVM_VERSION=0.40.2                  |
+ |- NODE_ALIAS=lts/iron                 |  -> build.args
+ `- OPENCODE_VERSION=latest             |
+                                        v
 docker-compose.yml (build.args)
- ├─ NVM_VERSION: ${NVM_VERSION:-0.40.2}
- └─ NODE_ALIAS:  ${NODE_ALIAS:-lts/iron}
-                            │
-                            ▼
-dockerfile (ARG → ENV → RUN)
- 1. ubuntu:24.04 como base
- 2. Instala: curl, ca-certificates, git, openssh-client, bash
- 3. Crea usuario sin privilegios: devuser
+ |- HOST_USERNAME: ${HOST_USERNAME:-devuser}
+ |- HOST_UID:      ${HOST_UID:-1000}
+ |- HOST_GID:      ${HOST_GID:-1000}
+ |- NVM_VERSION:   ${NVM_VERSION:-0.40.2}
+ |- NODE_ALIAS:    ${NODE_ALIAS:-lts/iron}
+ `- OPENCODE_VERSION: ${OPENCODE_VERSION:-latest}
+                                        |
+                                        v
+Dockerfile — Stage 1 (builder)
+ 1. ubuntu:24.04 base
+ 2. Instala: curl, ca-certificates, bash
+ 3. Crea usuario con HOST_UID/HOST_GID
  4. Instala NVM v${NVM_VERSION}
  5. Instala Node.js ${NODE_ALIAS} via NVM
- 6. Instala opencode-ai globalmente via npm
-                            │
-                            ▼
+ 6. Instala opencode-ai@${OPENCODE_VERSION} globalmente
+                                        |
+                                        v
+Dockerfile — Stage 2 (runtime)
+ 1. ubuntu:24.04 base (sin curl)
+ 2. Instala: ca-certificates, git, openssh-client, bash
+ 3. Crea mismo usuario con mismo HOST_UID/HOST_GID
+ 4. COPY --from=builder ~/.nvm (Node + opencode-ai)
+ 5. Agrega NVM source a .bashrc
+ 6. Define HEALTHCHECK
+ 7. Define ENTRYPOINT + CMD
+                                        |
+                                        v
 imagen: opencode-bedrock:latest
 ```
 
-### Fase 2 — Runtime (`docker compose run --rm opencode`)
+### Fase 2 — Runtime (`docker compose run --rm opencode` o `make run`)
 
 ```text
 .env (env_file)
- ├─ AWS_BEARER_TOKEN_BEDROCK  ──┐
- ├─ AWS_REGION                ──┤  inyectados como env vars del proceso
- ├─ CONTAINER_MEMORY          ──┤
- └─ CONTAINER_CPUS            ──┘
-                                │
-                                ▼
+ |- AWS_BEARER_TOKEN_BEDROCK  --+
+ |- AWS_REGION                 |  -> env vars del proceso (no archivo en /workspace)
+ |- CONTAINER_MEMORY           |
+ `- CONTAINER_CPUS             |
+                               v
 docker-compose.yml (runtime)
- ├─ volume: ${PWD}/workspace → /workspace
- ├─ stdin_open + tty (terminal interactivo)
- ├─ cap_drop ALL + cap_add selectivo
- ├─ memory + CPU limits
- └─ no-new-privileges: true
-                                │
-                                ▼
-ENTRYPOINT: bash -c "source $NVM_DIR/nvm.sh && exec opencode"
- └─ opencode lee /workspace/opencode.json
-     └─ carga /workspace/instructions.md
+ |- volume: ${PWD}/workspace -> /workspace   (lectura/escritura)
+ |- read_only: true                          (resto del filesystem, inmutable)
+ |- tmpfs: /tmp, ~/.cache, ~/.local, etc.   (escritura temporal)
+ |- stdin_open + tty                        (terminal interactivo)
+ |- cap_drop ALL + cap_add selectivo
+ |- memory + CPU limits
+ `- no-new-privileges: true
+                               |
+                               v
+ENTRYPOINT: source $NVM_DIR/nvm.sh && exec opencode
+ `- opencode lee /workspace/opencode.json
+     `- carga /workspace/instructions.md
 ```
 
-### Por qué `build` y `run` son fases separadas
+### Por que build y run son fases separadas
 
-La imagen se construye **una sola vez** y se reutiliza en cada ejecución. Esto garantiza:
+La imagen se construye **una sola vez** y se reutiliza en cada ejecucion:
 
 - Reproducibilidad: todos ejecutan exactamente el mismo entorno
-- Velocidad: no se reinstala Node ni opencode-ai en cada sesión
+- Velocidad: no se reinstala Node ni opencode-ai en cada sesion
 - Inmutabilidad: el runtime no puede modificar la imagen base
 
 ---
 
-## 3. dockerfile — análisis línea a línea
+## 3. Dockerfile — analisis por stage
 
-### Base e imagen
-
-```dockerfile
-FROM ubuntu:24.04
-```
-
-Se eligió Ubuntu 24.04 LTS sobre alternativas como Alpine o Debian slim por compatibilidad con NVM y con las dependencias del sistema que opencode-ai puede requerir en runtime. Alpine usa `musl libc` en lugar de `glibc`, lo que puede causar problemas con ciertos binarios de Node.js.
+### Stage 0: ARGs globales
 
 ```dockerfile
-LABEL description="OpenCode AI + AWS Bedrock Bearer Token | NVM configurable via .env"
-```
-
-Metadato de la imagen. Visible con `docker inspect opencode-bedrock:latest`.
-
----
-
-### Build args y variables de entorno
-
-```dockerfile
+ARG HOST_USERNAME=devuser
+ARG HOST_UID=1000
+ARG HOST_GID=1000
 ARG NVM_VERSION=0.40.2
 ARG NODE_ALIAS=lts/iron
+ARG OPENCODE_VERSION=latest
 ```
 
-Los `ARG` son variables que existen **solo durante el build**. No persisten en la imagen final ni son accesibles en runtime. Reciben sus valores desde `docker-compose.yml → build.args`, que a su vez los lee del `.env`.
+Los ARGs declarados **antes del primer FROM** son globales: disponibles en todos los stages
+si se re-declaran dentro de cada uno. Los valores llegan desde `docker-compose build.args`,
+que los lee de `.env`. Los defaults (`:-`) garantizan que el proyecto arranque
+incluso sin `.env` configurado.
+
+### Stage 1: builder
 
 ```dockerfile
-ENV DEBIAN_FRONTEND=noninteractive
-ENV NVM_DIR=/home/devuser/.nvm
-ENV NODE_ALIAS=${NODE_ALIAS}
-ENV NVM_VERSION=${NVM_VERSION}
+FROM ubuntu:24.04 AS builder
+ARG HOST_USERNAME
+ARG HOST_UID
+ARG HOST_GID
+ARG NVM_VERSION
+ARG NODE_ALIAS
+ARG OPENCODE_VERSION
 ```
 
-Las `ENV` sí persisten en la imagen y están disponibles en runtime. Hay dos usos distintos aquí:
+Re-declarar los ARGs en cada stage es obligatorio en Docker multi-stage.
+Sin la re-declaracion, el stage no puede acceder al valor.
 
-- `DEBIAN_FRONTEND=noninteractive`: evita que `apt-get` muestre prompts interactivos durante el build.
-- `NVM_DIR`: path donde NVM se instala. Necesario en runtime porque el entrypoint lo usa para hacer `source`.
-- `NODE_ALIAS` y `NVM_VERSION`: se propagan desde `ARG` a `ENV` para que el entrypoint pueda referenciarlos si es necesario.
+```dockerfile
+ENV NVM_DIR=/home/${HOST_USERNAME}/.nvm
+```
 
-> **Punto crítico:** los `ARG` con valores sensibles (tokens, passwords) quedan registrados en el historial de la imagen (`docker history`). Por eso las credenciales AWS van en `env_file` (runtime), **nunca** como `ARG`.
-
----
-
-### Dependencias del sistema
+La variable `HOST_USERNAME` es un ARG resuelto en build-time. Docker sustituye
+el valor real (ej. `Marcos`) al construir la imagen, bakeando `/home/Marcos/.nvm`
+como valor permanente del ENV. Este path se usa en el ENTRYPOINT de runtime.
 
 ```dockerfile
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates git openssh-client bash \
+    curl ca-certificates bash \
     && rm -rf /var/lib/apt/lists/*
 ```
 
-Tres decisiones de optimización en una sola capa:
-
-1. **`--no-install-recommends`**: instala solo los paquetes listados, sin dependencias recomendadas adicionales. Reduce el tamaño de imagen significativamente.
-
-2. **`rm -rf /var/lib/apt/lists/*`**: elimina el índice de paquetes de apt después de instalar. Ese índice puede ocupar decenas de MB y no se necesita en runtime. Si no se hace en el mismo `RUN`, la capa que contiene los archivos ya quedó grabada y el `rm` posterior no reduce el tamaño.
-
-3. **Una sola instrucción `RUN`**: cada `RUN` crea una capa en la imagen. Encadenar con `&&` garantiza que `apt-get update` y la instalación estén en la misma capa, evitando que Docker use un índice desactualizado del cache.
-
-Paquetes instalados y por qué:
-
-| Paquete          | Motivo                                               |
-| ---------------- | ---------------------------------------------------- |
-| `curl`           | Descargar el script de instalación de NVM            |
-| `ca-certificates`| Validar certificados TLS en las descargas            |
-| `git`            | opencode-ai necesita git para ciertas operaciones    |
-| `openssh-client` | Permite al agente trabajar con repos via SSH         |
-| `bash`           | Shell requerido por NVM y el entrypoint              |
-
----
-
-### Usuario sin privilegios
+El builder instala `curl` (necesario para el script de NVM) pero **no instala git ni openssh-client**
+porque no se necesitan para el build. Esos van en el stage runtime. El `rm -rf /var/lib/apt/lists/*`
+en el mismo `RUN` garantiza que el indice no quede en la capa de la imagen.
 
 ```dockerfile
-RUN useradd -m -s /bin/bash devuser \
+RUN groupadd -g ${HOST_GID} ${HOST_USERNAME} \
+    && useradd -m -u ${HOST_UID} -g ${HOST_GID} -s /bin/bash ${HOST_USERNAME}
+```
+
+Se crea el usuario con el UID/GID exacto del host. Esto es el nucleo del
+mecanismo de paridad de usuario — ver seccion 6.
+
+### Stage 2: runtime
+
+```dockerfile
+FROM ubuntu:24.04
+ARG HOST_USERNAME
+ARG HOST_UID
+ARG HOST_GID
+ARG NODE_ALIAS
+ARG NVM_VERSION
+```
+
+Nuevo stage limpio. `curl` no esta presente. Cada ARG debe re-declararse para
+estar disponible en este stage.
+
+```dockerfile
+ENV HISTFILE=/tmp/.bash_history
+```
+
+Con `read_only: true` activo en runtime, bash no puede escribir el historial en
+`~/.bash_history` (filesystem inmutable). Este ENV redirige el historial a `/tmp`,
+que es un tmpfs escribible. Sin esto, bash emite un error al cerrar la sesion.
+
+```dockerfile
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git openssh-client bash \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Runtime solo instala lo necesario para el agente: `git` y `openssh-client`
+para trabajar con repositorios. `curl` no esta — superficie de ataque reducida.
+
+```dockerfile
+RUN groupadd -g ${HOST_GID} ${HOST_USERNAME} \
+    && useradd -m -u ${HOST_UID} -g ${HOST_GID} -s /bin/bash ${HOST_USERNAME} \
     && mkdir -p /workspace \
-    && chown devuser:devuser /workspace
-
-USER devuser
-WORKDIR /home/devuser
+    && chown ${HOST_USERNAME}:${HOST_USERNAME} /workspace
 ```
 
-Correr como `root` dentro de un contenedor es un riesgo: si hay una vulnerabilidad en opencode-ai o en el modelo que ejecuta comandos, el atacante tendría privilegios de root sobre el filesystem del contenedor y potencialmente sobre el host (con volúmenes montados).
-
-`devuser` es un usuario sin privilegios con UID/GID asignados automáticamente por el sistema. El directorio `/workspace` se crea y se le asigna propiedad a `devuser` para que el agente pueda leer y escribir archivos del proyecto.
-
----
-
-### Instalación de NVM y Node.js
+El mismo usuario con el mismo UID/GID se crea en el stage runtime.
+`/workspace` se crea y se le asigna propiedad al usuario.
 
 ```dockerfile
-RUN curl -o- \
-    https://raw.githubusercontent.com/nvm-sh/nvm/v${NVM_VERSION}/install.sh \
-    | bash
+COPY --from=builder --chown=${HOST_USERNAME}:${HOST_USERNAME} \
+    /home/${HOST_USERNAME}/.nvm \
+    /home/${HOST_USERNAME}/.nvm
 ```
 
-NVM (Node Version Manager) se instala descargando y ejecutando su script oficial. Se elige NVM sobre instalar Node directamente desde apt por tres razones:
+Copia el directorio `.nvm` completo del builder al runtime. Este directorio
+contiene Node.js, npm y opencode-ai (instalados globalmente). El `--chown`
+garantiza que el usuario del runtime puede ejecutar los binarios.
 
-1. **Flexibilidad de versión**: cambiar `NODE_ALIAS` en `.env` y reconstruir instala una versión diferente de Node sin modificar el dockerfile.
-2. **Versiones LTS confiables**: `lts/iron` (Node 20) y `lts/jod` (Node 22) son aliases que apuntan siempre a la última versión del LTS respectivo.
-3. **Sin sudo**: NVM instala Node en el directorio home del usuario, sin requerir permisos de sistema.
+**Por que esto funciona sin reinstalar nada:**
+NVM instala Node en `~/.nvm/versions/node/<version>/bin/`. Al copiar `.nvm`,
+todos esos binarios estan disponibles. El ENTRYPOINT los activa via
+`source $NVM_DIR/nvm.sh` que modifica el PATH del proceso.
 
 ```dockerfile
-RUN bash -c "\
-    source $NVM_DIR/nvm.sh && \
-    nvm install ${NODE_ALIAS} && \
-    nvm alias default ${NODE_ALIAS} && \
-    nvm use default && \
-    node --version && npm --version"
+RUN echo 'source "$NVM_DIR/nvm.sh"' >> /home/${HOST_USERNAME}/.bashrc
 ```
 
-NVM modifica el `PATH` vía `source`, no como un binario del sistema. Por eso cada `RUN` que necesita Node debe hacer `source $NVM_DIR/nvm.sh` antes. Las líneas `node --version && npm --version` al final sirven como validación en tiempo de build: si algo falló, el build falla aquí con un error claro.
-
----
-
-### Instalación de opencode-ai
+Agrega la activacion de NVM al `.bashrc` del usuario en el runtime stage.
+Esto permite que `docker exec container bash` (sin pasar por el ENTRYPOINT)
+tambien tenga Node disponible.
 
 ```dockerfile
-RUN bash -c "source $NVM_DIR/nvm.sh && npm install -g opencode-ai"
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+    CMD bash -c "source $NVM_DIR/nvm.sh && opencode --version" || exit 1
 ```
 
-Se instala globalmente (`-g`) para que el binario `opencode` esté disponible en el PATH del usuario. La instalación global de npm con NVM coloca el binario en `~/.nvm/versions/node/<version>/bin/opencode`, que NVM agrega al PATH al hacer `source nvm.sh`.
-
----
-
-### Directorio de trabajo y punto de entrada
-
-```dockerfile
-WORKDIR /workspace
-```
-
-Cambia el directorio de trabajo al `/workspace`. Este es el directorio que se montará desde el host y donde opencode buscará su archivo de configuración `opencode.json`.
+Verifica que el binario `opencode` es ejecutable. Solo aplica a contenedores
+de larga vida (`docker compose up`), no a `docker compose run --rm`.
 
 ```dockerfile
 ENTRYPOINT ["bash", "-c", "source $NVM_DIR/nvm.sh && exec \"$@\"", "--"]
 CMD ["opencode"]
 ```
 
-Esta es la parte más técnica de la configuración. Se descompone así:
-
-**El problema de NVM en Docker:**
-NVM no instala Node como un binario del sistema. Modifica el `PATH` del shell actual mediante `source`. Cuando Docker ejecuta un comando, lo hace sin un shell login completo, así que `~/.bashrc` y `~/.bash_profile` no se cargan. Sin `source $NVM_DIR/nvm.sh`, Node no existe en el PATH y `opencode` no arranca.
-
-**La solución — ENTRYPOINT como wrapper:**
-
-```bash
-bash -c "source $NVM_DIR/nvm.sh && exec \"$@\"" -- opencode
-```
-
-- `bash -c "..."`: ejecuta el string como un comando bash.
-- `source $NVM_DIR/nvm.sh`: carga NVM en el PATH de ese proceso bash.
-- `exec "$@"`: reemplaza el proceso bash actual con el comando recibido como argumentos (`opencode` por defecto). El `exec` es clave: sustituye el proceso en lugar de crear un subproceso hijo, lo que garantiza que las señales del sistema (SIGTERM, SIGINT) lleguen directamente a `opencode` y no se pierdan en el proceso bash wrapper.
-- `"--"`: separador que indica a bash que lo que sigue son argumentos posicionales, no flags.
-- `CMD ["opencode"]`: el valor por defecto de `"$@"`. Se puede sobreescribir al llamar `docker compose run --rm opencode bash` para entrar al shell.
+El `exec "$@"` reemplaza el proceso bash con el comando real (`opencode`
+por defecto). Esto garantiza que SIGTERM/SIGINT lleguen directamente
+al proceso opencode y no se pierdan en el wrapper bash.
 
 ---
 
-## 4. docker-compose.yml — análisis sección a sección
+## 4. docker-compose.yml — analisis seccion a seccion
 
-### Build
+### Build args — identidad del usuario
 
 ```yaml
 build:
-  context: .
-  dockerfile: Dockerfile
   args:
+    HOST_USERNAME: ${HOST_USERNAME:-devuser}
+    HOST_UID: ${HOST_UID:-1000}
+    HOST_GID: ${HOST_GID:-1000}
     NVM_VERSION: ${NVM_VERSION:-0.40.2}
     NODE_ALIAS: ${NODE_ALIAS:-lts/iron}
+    OPENCODE_VERSION: ${OPENCODE_VERSION:-latest}
 ```
 
-- **`context: .`**: Docker envía el directorio raíz del proyecto al daemon para construir. Un `.dockerignore` bien configurado (ver sección de mejoras) puede reducir drásticamente lo que se envía.
-- **`args`**: pasa las variables de build al dockerfile. La sintaxis `${VAR:-default}` establece un valor por defecto si la variable no está definida en `.env`, haciendo que el proyecto funcione incluso sin `.env` configurado (con valores seguros).
-
-### Imagen y contenedor
-
-```yaml
-image: opencode-bedrock:latest
-container_name: opencode_bedrock
-```
-
-- **`image`**: nombra la imagen construida localmente. Al hacer `docker compose build`, la imagen queda disponible como `opencode-bedrock:latest` en el daemon local.
-- **`container_name`**: nombre fijo del contenedor. Útil para `docker logs opencode_bedrock` o `docker exec opencode_bedrock ...`. Sin este campo, Docker genera un nombre aleatorio en cada ejecución.
+Los tres primeros (`HOST_*`) son los que permiten la paridad de usuario.
+Sin ellos el Dockerfile usaria `devuser` con UID=1000, que probablemente
+no coincide con el usuario real del host.
 
 ### Volumen — aislamiento del filesystem
 
@@ -296,9 +314,38 @@ volumes:
   - ${PWD}/workspace:/workspace
 ```
 
-El corazón del modelo de seguridad del filesystem. Solo el subdirectorio `workspace/` del host se monta en el contenedor. Todos los archivos fuera de `workspace/` (`.env`, `dockerfile`, `docker-compose.yml`) son completamente invisibles para el agente.
+Solo `workspace/` se monta. El agente no puede acceder a `.env`,
+`Dockerfile` ni `docker-compose.yml`.
 
-`${PWD}` se resuelve en el directorio desde donde se ejecuta `docker compose`, que debe ser siempre la raíz del proyecto. Esto hace el path del volumen portable entre máquinas.
+### Filesystem read-only + tmpfs
+
+```yaml
+read_only: true
+tmpfs:
+  - /tmp:mode=1777
+  - /home/${HOST_USERNAME:-devuser}/.cache:mode=0755
+  - /home/${HOST_USERNAME:-devuser}/.local:mode=0755
+  - /home/${HOST_USERNAME:-devuser}/.npm:mode=0755
+  - /home/${HOST_USERNAME:-devuser}/.config:mode=0755
+```
+
+`read_only: true` hace el filesystem del contenedor completamente inmutable,
+excepto los volumenes montados y los tmpfs declarados.
+
+Los tmpfs son montajes en memoria que permiten escritura temporal sin
+persistencia. Se usan para los directorios donde opencode-ai y Node.js
+escriben en runtime:
+
+| Ruta tmpfs      | Que escribe ahi                              |
+| --------------- | -------------------------------------------- |
+| `/tmp`          | Archivos temporales del sistema y Node.js    |
+| `~/.cache`      | Cache de opencode-ai y otras herramientas    |
+| `~/.local`      | Datos de aplicaciones (XDG Base Dir spec)    |
+| `~/.npm`        | Cache de npm (si se invoca npm en runtime)   |
+| `~/.config`     | Configuracion de aplicaciones                |
+
+> Si opencode falla con `read-only file system`, identificar el path en el log
+> y agregar una entrada en la seccion `tmpfs:` de `docker-compose.yml`.
 
 ### Variables de entorno en runtime
 
@@ -307,45 +354,17 @@ env_file:
   - .env
 ```
 
-Carga todas las variables del `.env` como variables de entorno del proceso principal del contenedor. Diferencia clave con `build.args`:
+Diferencia clave entre `build.args` y `env_file`:
 
-| Característica       | `build.args`                | `env_file`                     |
-| -------------------  | -------------------------   | ------------------------------ |
-| Disponibilidad       | Solo durante el build       | Solo durante el runtime        |
-| Visible en imagen    | Sí (en historial)           | No                             |
-| Acceso desde agente  | No                          | Sí (via `printenv` en proceso) |
-| Uso en este proyecto | `NVM_VERSION`, `NODE_ALIAS` | Credenciales AWS, recursos     |
+| Caracteristica       | `build.args`                         | `env_file`                      |
+| -------------------- | ------------------------------------ | ------------------------------- |
+| Disponibilidad       | Solo durante el build                | Solo durante el runtime         |
+| Visible en imagen    | Si (en docker history)               | No                              |
+| Acceso desde agente  | No                                   | Si (via printenv en el proceso) |
+| Uso en este proyecto | HOST_*, NVM_VERSION, OPENCODE_VERSION| Credenciales AWS, recursos      |
 
-El `.env` **no** se monta como archivo. Las variables se inyectan directamente como variables de entorno del proceso, lo que significa que el archivo físico `.env` no existe en ningún path dentro del contenedor.
-
-### Terminal interactivo
-
-```yaml
-stdin_open: true
-tty: true
-```
-
-opencode-ai es una aplicación CLI interactiva que requiere una terminal real. Sin estas dos opciones el contenedor arrancaría y terminaría inmediatamente porque no hay entrada estándar. Equivalente a `docker run -it`.
-
-### Límites de recursos
-
-```yaml
-deploy:
-  resources:
-    limits:
-      memory: ${CONTAINER_MEMORY:-2G}
-      cpus: '${CONTAINER_CPUS:-2.0}'
-```
-
-El agente de IA puede ser intensivo en CPU y memoria dependiendo de las tareas. Los límites evitan que un proceso descontrolado consuma todos los recursos del host. Los valores por defecto (2G RAM, 2 CPUs) son conservadores; el `.env.example` sugiere valores más altos para máquinas con más recursos.
-
-### Política de reinicio
-
-```yaml
-restart: "no"
-```
-
-Un agente de IA interactivo no debe reiniciarse automáticamente. Si termina (por error, por el usuario, o porque el token expiró), debe reiniciarse manualmente con contexto consciente. `restart: always` o `restart: on-failure` tendría sentido para servicios de larga vida (APIs, workers), no para CLIs interactivos.
+El `.env` no se monta como archivo. Las variables se inyectan como env vars
+del proceso — el archivo fisico no existe dentro del contenedor.
 
 ### Seguridad de capabilities
 
@@ -360,277 +379,287 @@ security_opt:
   - "no-new-privileges:true"
 ```
 
-Linux capabilities son subdivisiones de los privilegios de root. Por defecto, Docker otorga un conjunto amplio a los contenedores. Este proyecto aplica el principio de mínimo privilegio:
+`cap_drop: ALL` elimina todas las Linux capabilities del contenedor.
+`cap_add` restaura solo las tres necesarias:
 
-**`cap_drop: ALL`** elimina todas las capabilities, incluyendo las que Docker asigna por defecto como `NET_BIND_SERVICE`, `DAC_OVERRIDE`, `KILL`, `NET_RAW`, entre otras.
+| Capability | Motivo                                              |
+| ---------- | --------------------------------------------------- |
+| `CHOWN`    | Cambiar ownership de archivos en `/workspace`       |
+| `SETUID`   | Operaciones de NVM al configurar el entorno Node    |
+| `SETGID`   | Idem para grupos                                    |
 
-**`cap_add`** restaura solo las tres necesarias para que NVM y npm funcionen correctamente con el usuario `devuser`:
-
-| Capability | Por qué se necesita |
-| ---------- | ------------------- |
-| `CHOWN` | Cambiar la propiedad de archivos en `/workspace` |
-| `SETUID` | Operaciones de NVM al configurar el entorno Node |
-| `SETGID` | Ídem para grupos |
-
-**`no-new-privileges: true`** previene que cualquier proceso dentro del contenedor adquiera más privilegios de los que tiene al arrancar, incluso mediante binarios SUID. Esto bloquea una clase completa de ataques de escalada de privilegios.
+`no-new-privileges: true` bloquea la escalada de privilegios via binarios SUID.
 
 ---
 
 ## 5. .env — variables y su ciclo de vida
 
 ```ini
-# Build-time: van a dockerfile via docker-compose build.args
+# Identidad del usuario host (auto-completado por setup.sh)
+HOST_USERNAME=Marcos
+HOST_UID=1001
+HOST_GID=1001
+
+# Build-time: van al Dockerfile via docker-compose build.args
 NODE_ALIAS=lts/iron
 NVM_VERSION=0.40.2
+OPENCODE_VERSION=latest
 
-# Runtime: van al proceso via env_file
+# Runtime: configuracion del contenedor (interpolacion en docker-compose.yml)
 CONTAINER_MEMORY=8G
 CONTAINER_CPUS=6.0
+
+# Runtime: credenciales AWS (van al proceso via env_file)
 AWS_BEARER_TOKEN_BEDROCK=<token>
 AWS_REGION=us-east-1
 ```
 
-### Ciclo de vida de cada variable
+### Ciclo de vida de cada grupo de variables
 
 ```text
-NODE_ALIAS, NVM_VERSION
+HOST_USERNAME, HOST_UID, HOST_GID
+    .env (escrito por setup.sh)
+     `-> docker-compose build.args
+          `-> Dockerfile ARG (build-time)
+               `-> useradd -u ${HOST_UID} (bakeado en imagen)
+                    `-> ENV NVM_DIR=/home/${HOST_USERNAME}/.nvm (bakeado)
+
+NODE_ALIAS, NVM_VERSION, OPENCODE_VERSION
     .env
-     └─> docker-compose build.args
-          └─> dockerfile ARG
-               └─> dockerfile ENV (persiste en imagen)
-                    └─> runtime: disponible como $NODE_ALIAS, $NVM_VERSION
+     `-> docker-compose build.args
+          `-> Dockerfile ARG -> ENV (persiste en imagen)
 
 CONTAINER_MEMORY, CONTAINER_CPUS
     .env
-     └─> docker-compose (interpolación en deploy.resources.limits)
-          └─> configuración del contenedor (no es una env var del proceso)
+     `-> docker-compose (interpolacion en deploy.resources.limits)
+          `-> configuracion del contenedor (NO es env var del proceso)
 
 AWS_BEARER_TOKEN_BEDROCK, AWS_REGION
     .env
-     └─> docker-compose env_file
-          └─> proceso del contenedor (env var del proceso, no un archivo)
-               └─> opencode-ai lo lee al autenticarse con Bedrock
+     `-> docker-compose env_file
+          `-> proceso del contenedor (env var del proceso, no archivo)
+               `-> opencode-ai lo usa para autenticarse con Bedrock
 ```
 
-### Por qué las credenciales NO van en build args
+### Por que las credenciales NO van en build.args
 
-Si `AWS_BEARER_TOKEN_BEDROCK` se pasara como `ARG` en el dockerfile, quedaría registrado en el historial de capas de la imagen:
+Si `AWS_BEARER_TOKEN_BEDROCK` se pasara como `ARG`, quedaria en el historial de la imagen:
 
 ```bash
-# Esto revelaría el token:
+# Esto revelaria el token:
 docker history opencode-bedrock:latest --no-trunc
 ```
 
-Las variables pasadas via `env_file` en runtime nunca tocan la imagen. Solo existen en la memoria del proceso durante la ejecución del contenedor.
+Las variables de `env_file` nunca tocan la imagen. Existen solo en la memoria del proceso.
 
 ---
 
 ## 6. Modelo de seguridad
 
-El diseño aplica defensa en profundidad con múltiples capas independientes:
+El diseno aplica defensa en profundidad con multiples capas independientes:
 
 ```text
 Capa 1 — Imagen inmutable
-  └─ Credenciales nunca bakeadas en la imagen
-  └─ Node instalado como usuario sin privilegios
+  `- Credenciales nunca bakeadas en la imagen
+  `- curl ausente del stage runtime (superficie reducida)
 
 Capa 2 — Filesystem aislado
-  └─ Solo workspace/ montado: .env, dockerfile, docker-compose.yml inaccesibles
-  └─ El agente no puede leer su propia configuración de infraestructura
+  `- Solo workspace/ montado: .env, Dockerfile, docker-compose.yml inaccesibles
+  `- read_only: true — el agente no puede modificar binarios ni instalar software
+  `- tmpfs para directorios de escritura temporal (sin persistencia)
 
-Capa 3 — Proceso restringido
-  └─ cap_drop ALL + cap_add mínimo
-  └─ no-new-privileges: true
-  └─ Usuario devuser (sin root)
+Capa 3 — Paridad de usuario host/contenedor
+  `- HOST_UID/GID iguales al host: ownership de archivos en workspace es correcto
+  `- Sin conflictos de permisos en git, editores y herramientas del host
 
-Capa 4 — Credenciales inyectadas, no almacenadas
-  └─ env_file inyecta vars al proceso
-  └─ Archivo .env nunca existe como ruta accesible en /workspace
+Capa 4 — Proceso restringido
+  `- cap_drop ALL + cap_add minimo (CHOWN, SETUID, SETGID)
+  `- no-new-privileges: true
+  `- Usuario HOST_USERNAME (no root)
 
-Capa 5 — Control de comportamiento del agente
-  └─ instructions.md prohíbe leer vars de entorno y archivos del sistema
-  └─ Respuesta estándar ante solicitudes que violen la política
+Capa 5 — Credenciales inyectadas, no almacenadas
+  `- env_file inyecta vars al proceso, no monta el archivo .env
+  `- .env nunca existe como ruta accesible dentro del contenedor
+
+Capa 6 — Control de comportamiento del agente
+  `- instructions.md prohibe leer env vars y archivos del sistema
+  `- Respuesta estandar ante solicitudes que violen la politica
 ```
 
-Ninguna capa es suficiente por sí sola. La combinación hace que comprometer el sistema requiera vulnerar múltiples controles independientes.
+### Problema de paridad UID/GID — explicacion detallada
+
+Cuando Docker monta un volumen, los archivos del host son visibles en el contenedor
+con su UID/GID original. Si el usuario del host tiene UID=1001 pero el contenedor
+tiene un usuario con UID=1000, ocurre esto:
+
+```text
+Host:                              Contenedor:
+Marcos (UID=1001)                   devuser (UID=1000)
+workspace/archivo.ts (owner=1001)  /workspace/archivo.ts (owner=1001 = ???)
+                                   -> devuser (1000) NO puede escribir
+                                   -> git commit falla
+                                   -> editor no puede guardar
+```
+
+Con paridad UID/GID (via `setup.sh`):
+
+```text
+Host:                              Contenedor:
+Marcos (UID=1001)                   Marcos (UID=1001)
+workspace/archivo.ts (owner=1001)  /workspace/archivo.ts (owner=1001 = Marcos)
+                                   -> escritura permitida
+                                   -> git funciona correctamente
+                                   -> editores del host pueden modificar
+```
 
 ---
 
-## 7. Ventajas del diseño actual
+## 7. Ventajas del diseno actual
 
 ### Reproducibilidad total
 
-El mismo `dockerfile` + `.env` produce el mismo entorno en cualquier máquina con Docker. No hay dependencias del sistema host más allá de Docker y Docker Compose. Un nuevo miembro del equipo ejecuta `cp .env.example .env && docker compose build && docker compose run --rm opencode` y tiene el agente funcionando.
+`bash setup.sh && make build && make run` produce el mismo entorno en cualquier
+maquina con Docker. No hay dependencias del sistema host mas alla de Docker,
+Docker Compose y make.
 
-### Versionado explícito de dependencias
+### Paridad de usuario — sin fricciones de permisos
 
-`NVM_VERSION` y `NODE_ALIAS` están en `.env.example`, no hardcodeados en el dockerfile. Actualizar a una nueva versión de Node es un cambio en una variable.
+Los archivos que el agente crea en `workspace/` tienen el mismo propietario que
+el usuario del host. git, editores y herramientas del host pueden modificarlos
+sin conflictos.
 
-### Separación build-time / runtime
+### Build multi-stage — imagen runtime limpia
 
-Las variables de build (`NODE_ALIAS`, `NVM_VERSION`) son fijas por imagen construida. Las variables de runtime (`AWS_BEARER_TOKEN_BEDROCK`, recursos) pueden cambiar sin reconstruir. Esto es correcto: el token puede rotarse sin invalidar la imagen cacheada.
+`curl` y los artefactos de instalacion de NVM solo existen en el stage builder.
+La imagen runtime solo contiene lo necesario para ejecutar opencode-ai.
 
-### Imagen pequeña y sin bloat
+### Version fijable de opencode-ai
 
-`--no-install-recommends` y `rm -rf /var/lib/apt/lists/*` mantienen la imagen liviana. Solo se instala lo estrictamente necesario.
+`OPENCODE_VERSION` en `.env` permite fijar la version exacta de opencode-ai.
+El equipo controla cuando actualizar, evitando breaking changes silenciosos.
+
+### Filesystem read-only
+
+El agente no puede modificar su propio entorno de ejecucion, instalar software
+ni alterar binarios del sistema. Cualquier escritura fuera de `/workspace` y
+los tmpfs declarados falla de forma explicita.
+
+### Separacion build-time / runtime
+
+Las variables de build son fijas por imagen. Las de runtime pueden cambiar
+sin reconstruir. El token AWS puede rotarse sin invalidar el cache de Docker.
 
 ### CLI interactivo de primera clase
 
-`stdin_open + tty` garantizan que opencode funciona exactamente igual que si se ejecutara localmente. No hay diferencia de experiencia de usuario.
-
-### Portabilidad del workspace
-
-`${PWD}/workspace` resuelve el path absoluto en tiempo de ejecución. El proyecto puede vivir en cualquier directorio del host y el volumen se monta correctamente.
+`stdin_open + tty` garantizan que opencode funciona exactamente igual que
+si se ejecutara localmente.
 
 ---
 
-## 8. Puntos de mejora para contribuciones
+## 8. Mejoras implementadas y deudas tecnicas
 
-### 8.1 Agregar `.dockerignore`
+### Implementadas
 
-**Problema actual:** `build.context: .` envía todo el directorio raíz al daemon de Docker, incluyendo `.git/`, `README.md`, `DOCKER.md`, `.vscode/`, etc. Esto aumenta el tiempo de build y el build context innecesariamente.
+#### `.dockerignore` (era 8.1)
 
-**Solución:**
+Excluye `.git/`, `*.md`, `.vscode/`, `.env`, `workspace/` y otros archivos
+innecesarios del build context. El daemon de Docker recibe solo el `Dockerfile`.
 
-```dockerignore
-# .dockerignore
-.git/
-.vscode/
-*.md
-.env
-.env.*
-workspace/
-.pnotes/
-```
+#### Build multi-stage (era 8.2)
 
-**Impacto:** reducción del build context de MB a KB. Builds más rápidos. Sin efecto en la imagen resultante.
+Stage `builder` instala curl + NVM + Node + opencode-ai.
+Stage `runtime` copia solo `.nvm` desde builder. `curl` no llega a la imagen final.
 
----
+#### Soporte multi-plataforma ARM64 (era 8.3)
 
-### 8.2 Multi-stage build para imagen más pequeña
-
-**Problema actual:** las herramientas de build (curl, scripts de instalación) permanecen en la imagen final aunque no se usen en runtime.
-
-**Solución:**
-
-```dockerfile
-# Stage 1: builder
-FROM ubuntu:24.04 AS builder
-# ... instalar NVM, Node, opencode-ai ...
-
-# Stage 2: runtime (solo lo necesario)
-FROM ubuntu:24.04
-COPY --from=builder /home/devuser/.nvm /home/devuser/.nvm
-COPY --from=builder /home/devuser/.npm /home/devuser/.npm
-# Solo copiar los binarios, no las herramientas de instalación
-```
-
-**Impacto:** imagen runtime potencialmente 30-50% más pequeña. Mayor dificultad de mantenimiento del dockerfile.
-
----
-
-### 8.3 Soporte multi-plataforma (ARM64 / Apple Silicon)
-
-**Problema actual:** la imagen solo se construye para la arquitectura del host. En Apple Silicon (ARM64), Docker usa emulación para imágenes x86_64, lo que degrada el rendimiento.
-
-**Solución:**
-
-```yaml
-# docker-compose.yml
-build:
-  platforms:
-    - linux/amd64
-    - linux/arm64
-```
+Target `make build-multiplatform` ejecuta:
 
 ```bash
-# Build multi-plataforma con buildx
-docker buildx build --platform linux/amd64,linux/arm64 -t opencode-bedrock:latest .
+docker buildx build \
+    --platform linux/amd64,linux/arm64 \
+    --build-arg HOST_USERNAME=$(id -un) \
+    --build-arg HOST_UID=$(id -u) \
+    --build-arg HOST_GID=$(id -g) \
+    -t opencode-bedrock:latest --load .
 ```
 
-**Impacto:** rendimiento nativo en Apple Silicon. Requiere buildx y un builder configurado.
+Requiere `docker buildx` configurado. Para uso diario se sigue usando `make build`.
 
----
+#### Pin de version de opencode-ai (era 8.4)
 
-### 8.4 Pin de versión de opencode-ai
-
-**Problema actual:** `npm install -g opencode-ai` instala siempre la última versión. Un release con breaking changes puede romper el agente sin advertencia.
-
-**Solución:**
+`OPENCODE_VERSION` en `.env` se pasa como ARG al Dockerfile:
 
 ```dockerfile
-RUN bash -c "source $NVM_DIR/nvm.sh && npm install -g opencode-ai@0.x.x"
-```
-
-Con variable de build para flexibilidad:
-
-```dockerfile
-ARG OPENCODE_VERSION=latest
 RUN bash -c "source $NVM_DIR/nvm.sh && npm install -g opencode-ai@${OPENCODE_VERSION}"
 ```
 
-```ini
-# .env.example
-OPENCODE_VERSION=0.3.2
+Para fijar: cambiar `OPENCODE_VERSION=latest` a `OPENCODE_VERSION=0.3.2` en `.env`
+y reconstruir.
+
+#### Filesystem read-only con tmpfs (era 8.6)
+
+`read_only: true` en docker-compose + tmpfs para `/tmp`, `~/.cache`, `~/.local`,
+`~/.npm` y `~/.config`. Ver seccion 4 para detalles de cada ruta.
+
+#### Health check (era 8.8)
+
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+    CMD bash -c "source $NVM_DIR/nvm.sh && opencode --version" || exit 1
 ```
 
-**Impacto:** builds reproducibles y predecibles. El equipo controla cuándo actualizar opencode-ai.
+Disponible en el Dockerfile stage runtime.
+
+#### Makefile (era 8.9)
+
+```bash
+make setup    # Configurar .env con identidad del host
+make build    # Construir imagen
+make run      # Lanzar agente
+make shell    # Shell de debug
+make rebuild  # Reconstruir sin cache
+make clean    # Limpiar imagen y contenedores
+make logs     # Ver logs
+make build-multiplatform  # Build ARM64 + AMD64
+```
+
+#### Paridad de usuario host/contenedor (nuevo)
+
+`setup.sh` detecta `$(id -un)`, `$(id -u)`, `$(id -g)` y los escribe en `.env`.
+El Dockerfile usa `ARG HOST_USERNAME/UID/GID` para crear el usuario del contenedor
+con la misma identidad que el host, eliminando conflictos de permisos en `workspace/`.
 
 ---
 
-### 8.5 Docker secrets en lugar de env_file
+### Deudas tecnicas
 
-**Problema actual:** `env_file` inyecta el token como variable de entorno del proceso. Cualquier proceso dentro del contenedor puede leerlo con `printenv` o `/proc/self/environ`.
+#### Docker secrets / gestor de secretos (8.5)
 
-**Solución con Docker secrets (requiere Swarm mode o solución externa):**
+**Problema:** `env_file` inyecta el token como variable de entorno del proceso.
+Un proceso con acceso al PID puede leerlo via `/proc/self/environ`.
 
-```yaml
-# Alternativa práctica sin Swarm: wrapper script
-# Ver README.md, Opción 2 — gestor de secretos del shell
-```
-
-**Solución más viable para este setup:**
+**Solucion propuesta:**
 
 ```bash
-# Script de lanzamiento que lee de pass/1password/keychain
+# Inyectar desde gestor local (pass, 1password, keychain)
 AWS_BEARER_TOKEN_BEDROCK=$(pass opencode/bedrock) \
   docker compose run --rm -e AWS_BEARER_TOKEN_BEDROCK opencode
 ```
 
-Combinado con eliminar `AWS_BEARER_TOKEN_BEDROCK` del `.env` (solo usar el placeholder vacío).
+Combinado con eliminar `AWS_BEARER_TOKEN_BEDROCK` del `.env`.
 
-**Impacto:** el token nunca toca el disco. Máxima protección para la credencial más sensible.
-
----
-
-### 8.6 Sistema de archivos de solo lectura con tmpfs selectivo
-
-**Problema actual:** el contenedor tiene filesystem de lectura/escritura completo (excepto por lo que el mount excluye).
-
-**Solución:**
-
-```yaml
-# docker-compose.yml
-services:
-  opencode:
-    read_only: true
-    tmpfs:
-      - /tmp
-      - /home/devuser/.npm/_logs
-```
-
-**Impacto:** cualquier escritura fuera de `/workspace` y los `tmpfs` definidos falla. Reduce la superficie de ataque en caso de compromiso del agente.
+**Impacto:** el token nunca toca el disco. Maxima proteccion para la credencial mas sensible.
 
 ---
 
-### 8.7 Restricción de red
+#### Restriccion de red (8.7)
 
-**Problema actual:** el contenedor tiene acceso de red completo. El agente podría conectarse a cualquier endpoint externo.
+**Problema:** el contenedor tiene acceso de red completo. El agente podria conectarse
+a cualquier endpoint externo.
 
-**Solución:**
+**Solucion propuesta:**
 
 ```yaml
-# docker-compose.yml
 networks:
   bedrock_only:
     driver: bridge
@@ -641,83 +670,42 @@ services:
       - bedrock_only
 ```
 
-Combinado con reglas de firewall del host (`iptables`/`nftables`) que limiten el egress del contenedor a los rangos IP de AWS Bedrock en la región configurada.
+Combinado con reglas `iptables`/`nftables` en el host que limiten el egress
+a los rangos IP de AWS Bedrock en la region configurada.
 
-**Impacto:** impide exfiltración de datos por red. Requiere mantenimiento de rangos IP de AWS (que cambian).
-
----
-
-### 8.8 Health check
-
-**Problema actual:** Docker no sabe si el proceso opencode está realmente operativo o colgado.
-
-**Solución:**
-
-```dockerfile
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-  CMD bash -c "source $NVM_DIR/nvm.sh && opencode --version" || exit 1
-```
-
-**Impacto:** visibilidad del estado real del agente via `docker ps`. Útil si el contenedor se integra en un stack más grande.
+**Impacto:** impide exfiltracion de datos por red.
+**Complejidad:** alta — los rangos IP de AWS cambian y requieren mantenimiento.
 
 ---
 
-### 8.9 Makefile para operaciones comunes
+#### Base Debian slim (8.10)
 
-**Problema actual:** los comandos de docker compose son verbosos y fáciles de olvidar.
+**Problema:** `ubuntu:24.04` pesa ~77MB comprimida.
 
-**Solución:**
-
-```makefile
-# Makefile
-.PHONY: build run shell rebuild clean
-
-build:
- docker compose build
-
-run:
- docker compose run --rm opencode
-
-shell:
- docker compose run --rm opencode bash
-
-rebuild:
- docker compose build --no-cache
-
-clean:
- docker compose down --remove-orphans
- docker image rm opencode-bedrock:latest 2>/dev/null || true
-```
-
-**Impacto:** DX (developer experience) mejorada. `make run` es más amigable que recordar flags.
-
----
-
-### 8.10 Base Alpine o Debian slim
-
-**Problema actual:** `ubuntu:24.04` pesa ~77MB comprimida. Una base más liviana reduciría el tamaño.
-
-**Consideración:** Alpine usa `musl libc` que puede causar problemas con Node.js y NVM. `debian:12-slim` (~30MB) es una alternativa más segura que mantiene `glibc`.
+**Solucion propuesta:** `debian:12-slim` (~30MB) mantiene `glibc` (compatible con NVM)
+y reduce el tamano.
 
 ```dockerfile
 FROM debian:12-slim
 ```
 
-**Impacto:** imagen ~40-50MB más pequeña. Requiere pruebas exhaustivas de compatibilidad con NVM y opencode-ai.
+**Impacto:** imagen ~40-50MB mas pequena.
+**Complejidad:** alta — requiere pruebas exhaustivas de compatibilidad con NVM y opencode-ai.
 
 ---
 
-## Tabla resumen de mejoras
+### Tabla resumen
 
-| Mejora | Dificultad | Impacto seguridad | Impacto rendimiento | Prioridad |
-| ------ | ---------- | ----------------- | ------------------- | --------- |
-| `.dockerignore` | Baja | Ninguno | Alto (build) | Alta |
-| Pin de versión opencode-ai | Baja | Medio | Ninguno | Alta |
-| Makefile | Baja | Ninguno | Ninguno | Media |
-| Multi-plataforma ARM64 | Media | Ninguno | Alto (Apple Silicon) | Media |
-| Docker secrets / gestor | Media | Alto | Ninguno | Alta |
-| Filesystem read-only | Media | Alto | Ninguno | Media |
-| Multi-stage build | Alta | Bajo | Medio (imagen) | Baja |
-| Restriccion de red | Alta | Alto | Ninguno | Media |
-| Health check | Baja | Ninguno | Ninguno | Baja |
-| Base Alpine/Debian slim | Alta | Bajo | Medio (imagen) | Baja |
+| Mejora                         | Estado        | Dificultad | Impacto seguridad | Impacto tamano/velocidad |
+| ------------------------------ | ------------- | ---------- | ----------------- | ------------------------ |
+| `.dockerignore`                | Implementada  | Baja       | Ninguno           | Alto (build context)     |
+| Multi-stage build              | Implementada  | Alta       | Bajo              | Medio (imagen)           |
+| Multi-plataforma ARM64         | Implementada  | Media      | Ninguno           | Alto (Apple Silicon)     |
+| Pin version opencode-ai        | Implementada  | Baja       | Medio             | Ninguno                  |
+| Filesystem read-only + tmpfs   | Implementada  | Media      | Alto              | Ninguno                  |
+| Health check                   | Implementada  | Baja       | Ninguno           | Ninguno                  |
+| Makefile                       | Implementada  | Baja       | Ninguno           | Ninguno                  |
+| Paridad usuario host/contenedor| Implementada  | Media      | Medio             | Ninguno                  |
+| Docker secrets / gestor        | Deuda tecnica | Media      | Alto              | Ninguno                  |
+| Restriccion de red             | Deuda tecnica | Alta       | Alto              | Ninguno                  |
+| Base Debian slim               | Deuda tecnica | Alta       | Bajo              | Medio (imagen)           |
